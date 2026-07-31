@@ -1,24 +1,75 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 
 const REAL_BIN_ENV: &str = "CURSOR_AGENT_REAL_BIN";
 const API_KEY_ENV: &str = "CURSOR_API_KEY";
+const API_KEY_INFO_URL: &str = "https://api.cursor.com/v0/me";
 const AUTH_PREFIX: &[u8] = concat!(
     "{\"jsonrpc\":\"2.0\",\"method\":\"authenticate\",\"params\":{",
     "\"methodId\":\"cursor_login\"},\"id\":",
 )
 .as_bytes();
 const NO_HEADERS_SUFFIX: &[u8] = b"}";
-const HEADERS_SUFFIX: &[u8] = b",\"headers\":[]}";
+const HEADERS_PREFIX: &[u8] = b",\"headers\":[]";
+const TRACE_ID_PREFIX: &[u8] = b",\"traceId\":\"";
+const SPAN_ID_PREFIX: &[u8] = b",\"spanId\":\"";
+const SAMPLED_PREFIX: &[u8] = b",\"sampled\":";
 const RESPONSE_PREFIX: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":";
 const RESPONSE_SUFFIX: &[u8] = b",\"result\":{}}\n";
 const RESPONSE_CAPACITY: usize = 128;
 
+fn strip_hex_field<'a>(
+    value: &'a [u8],
+    prefix: &[u8],
+    expected_length: usize,
+) -> Option<&'a [u8]> {
+    let Some(remainder) = value.strip_prefix(prefix) else {
+        return Some(value);
+    };
+    let (hex, remainder) = remainder.split_at_checked(expected_length)?;
+    if !hex
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return None;
+    }
+    remainder.strip_prefix(b"\"")
+}
+
+fn valid_suffix(suffix: &[u8]) -> bool {
+    if suffix == NO_HEADERS_SUFFIX {
+        return true;
+    }
+    let Some(suffix) = suffix.strip_prefix(HEADERS_PREFIX) else {
+        return false;
+    };
+    let Some(suffix) = strip_hex_field(suffix, TRACE_ID_PREFIX, 32) else {
+        return false;
+    };
+    let Some(suffix) = strip_hex_field(suffix, SPAN_ID_PREFIX, 16) else {
+        return false;
+    };
+    let suffix = if let Some(remainder) = suffix.strip_prefix(SAMPLED_PREFIX) {
+        if let Some(remainder) = remainder.strip_prefix(b"true") {
+            remainder
+        } else if let Some(remainder) = remainder.strip_prefix(b"false") {
+            remainder
+        } else {
+            return false;
+        }
+    } else {
+        suffix
+    };
+    suffix == NO_HEADERS_SUFFIX
+}
+
 fn authenticate_id(line: &[u8]) -> Option<&[u8]> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
     let remainder = line.strip_prefix(AUTH_PREFIX)?;
     let (&first, _) = remainder.split_first()?;
 
@@ -43,7 +94,7 @@ fn authenticate_id(line: &[u8]) -> Option<&[u8]> {
     };
 
     let (id, suffix) = remainder.split_at(id_length);
-    if suffix != NO_HEADERS_SUFFIX && suffix != HEADERS_SUFFIX {
+    if !valid_suffix(suffix) {
         return None;
     }
     if RESPONSE_PREFIX.len() + id.len() + RESPONSE_SUFFIX.len() > RESPONSE_CAPACITY {
@@ -105,11 +156,56 @@ fn run_proxy(real_bin: &OsStr, args: &[OsString]) -> io::Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+fn run_account_probe(api_key: &OsStr) -> io::Result<i32> {
+    let mut child = Command::new("curl")
+        .args([
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "6",
+            "--header",
+            "@-",
+            API_KEY_INFO_URL,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("failed to capture Cursor API stdin"))?;
+    child_stdin.write_all(b"Authorization: Bearer ")?;
+    child_stdin.write_all(api_key.as_bytes())?;
+    child_stdin.write_all(b"\n")?;
+    drop(child_stdin);
+
+    let status = child.wait()?;
+    Ok(status.code().unwrap_or(1))
+}
+
 fn main() -> ExitCode {
     let real_bin = env::var_os(REAL_BIN_ENV).unwrap_or_else(|| OsString::from("cursor-agent"));
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let is_acp = args.first().is_some_and(|arg| arg == "acp");
-    let has_api_key = env::var_os(API_KEY_ENV).is_some_and(|key| !key.is_empty());
+    let api_key = env::var_os(API_KEY_ENV).filter(|key| !key.is_empty());
+    let has_api_key = api_key.is_some();
+    let is_about_json = args.as_slice() == ["about", "--format", "json"];
+
+    if has_api_key && is_about_json {
+        return match api_key.as_deref().map(run_account_probe) {
+            Some(Ok(code)) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Some(Err(error)) => {
+                eprintln!("Cursor API identity probe failed: {error}");
+                ExitCode::FAILURE
+            }
+            None => ExitCode::FAILURE,
+        };
+    }
 
     if !is_acp || !has_api_key {
         let error = Command::new(&real_bin).args(&args).exec();

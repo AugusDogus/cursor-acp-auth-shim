@@ -3,7 +3,39 @@
 const realBin = process.env.CURSOR_AGENT_REAL_BIN || "cursor-agent";
 const args = process.argv.slice(2);
 const isAcp = args[0] === "acp";
-const hasApiKey = Boolean(process.env.CURSOR_API_KEY);
+const apiKey = process.env.CURSOR_API_KEY;
+const hasApiKey = Boolean(apiKey);
+const isAboutJson =
+  args.length === 3 &&
+  args[0] === "about" &&
+  args[1] === "--format" &&
+  args[2] === "json";
+
+if (hasApiKey && isAboutJson) {
+  const probe = Bun.spawn(
+    [
+      "curl",
+      "--fail",
+      "--silent",
+      "--show-error",
+      "--connect-timeout",
+      "2",
+      "--max-time",
+      "6",
+      "--header",
+      "@-",
+      "https://api.cursor.com/v0/me",
+    ],
+    {
+      stdin: "pipe",
+      stdout: "inherit",
+      stderr: "inherit",
+    },
+  );
+  probe.stdin.write(`Authorization: Bearer ${apiKey}\n`);
+  probe.stdin.end();
+  process.exit(await probe.exited);
+}
 
 if (!isAcp || !hasApiKey) {
   const child = Bun.spawn([realBin, ...args], {

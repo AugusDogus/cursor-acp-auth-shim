@@ -12,6 +12,7 @@
 
 #define REAL_BIN_ENV "CURSOR_AGENT_REAL_BIN"
 #define API_KEY_ENV "CURSOR_API_KEY"
+#define API_KEY_INFO_URL "https://api.cursor.com/v0/me"
 
 extern char **environ;
 
@@ -34,18 +35,83 @@ static int write_all(int fd, const char *bytes, size_t length) {
   return 0;
 }
 
+static bool consume_literal(const char *line, size_t length, size_t *cursor,
+                            const char *literal, size_t literal_length) {
+  if (literal_length > length - *cursor ||
+      memcmp(line + *cursor, literal, literal_length) != 0) {
+    return false;
+  }
+  *cursor += literal_length;
+  return true;
+}
+
+static bool is_lower_hex(char byte) {
+  return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+}
+
+static bool consume_hex_field(const char *line, size_t length, size_t *cursor,
+                              const char *prefix, size_t prefix_length,
+                              size_t value_length) {
+  if (prefix_length > length - *cursor ||
+      memcmp(line + *cursor, prefix, prefix_length) != 0) {
+    return true;
+  }
+
+  size_t value_start = *cursor + prefix_length;
+  if (value_length + 1 > length - value_start) {
+    return false;
+  }
+  for (size_t index = 0; index < value_length; index++) {
+    if (!is_lower_hex(line[value_start + index])) {
+      return false;
+    }
+  }
+  if (line[value_start + value_length] != '"') {
+    return false;
+  }
+  *cursor = value_start + value_length + 1;
+  return true;
+}
+
 static bool matches_suffix(const char *line, size_t length, size_t cursor) {
   static const char no_headers[] = "}";
-  static const char with_headers[] = ",\"headers\":[]}";
+  static const char headers[] = ",\"headers\":[]";
+  static const char trace_id[] = ",\"traceId\":\"";
+  static const char span_id[] = ",\"spanId\":\"";
+  static const char sampled[] = ",\"sampled\":";
 
   if (length > cursor && line[length - 1] == '\n') {
     length--;
   }
+  if (length > cursor && line[length - 1] == '\r') {
+    length--;
+  }
   size_t remaining = length - cursor;
-  return (remaining == sizeof(no_headers) - 1 &&
-          memcmp(line + cursor, no_headers, remaining) == 0) ||
-         (remaining == sizeof(with_headers) - 1 &&
-          memcmp(line + cursor, with_headers, remaining) == 0);
+  if (remaining == sizeof(no_headers) - 1 &&
+      memcmp(line + cursor, no_headers, remaining) == 0) {
+    return true;
+  }
+  if (!consume_literal(line, length, &cursor, headers, sizeof(headers) - 1) ||
+      !consume_hex_field(line, length, &cursor, trace_id,
+                         sizeof(trace_id) - 1, 32) ||
+      !consume_hex_field(line, length, &cursor, span_id, sizeof(span_id) - 1,
+                         16)) {
+    return false;
+  }
+  if (sizeof(sampled) - 1 <= length - cursor &&
+      memcmp(line + cursor, sampled, sizeof(sampled) - 1) == 0) {
+    cursor += sizeof(sampled) - 1;
+    static const char true_value[] = "true";
+    static const char false_value[] = "false";
+    if (!consume_literal(line, length, &cursor, true_value,
+                         sizeof(true_value) - 1) &&
+        !consume_literal(line, length, &cursor, false_value,
+                         sizeof(false_value) - 1)) {
+      return false;
+    }
+  }
+  return length - cursor == sizeof(no_headers) - 1 &&
+         memcmp(line + cursor, no_headers, sizeof(no_headers) - 1) == 0;
 }
 
 static bool authenticate_id(const char *line, size_t length, const char **id,
@@ -130,6 +196,74 @@ static int wait_for_child(pid_t child) {
     return 128 + WTERMSIG(status);
   }
   return 1;
+}
+
+static int run_account_probe(const char *api_key) {
+  int input_pipe[2];
+  if (pipe2(input_pipe, O_CLOEXEC) < 0) {
+    perror("create Cursor API input pipe");
+    return 1;
+  }
+
+  posix_spawn_file_actions_t actions;
+  int action_result = posix_spawn_file_actions_init(&actions);
+  if (action_result != 0) {
+    errno = action_result;
+    perror("initialize Cursor API spawn actions");
+    close(input_pipe[0]);
+    close(input_pipe[1]);
+    return 1;
+  }
+  action_result =
+      posix_spawn_file_actions_adddup2(&actions, input_pipe[0], STDIN_FILENO);
+  if (action_result == 0) {
+    action_result = posix_spawn_file_actions_addclose(&actions, input_pipe[0]);
+  }
+  if (action_result == 0) {
+    action_result = posix_spawn_file_actions_addclose(&actions, input_pipe[1]);
+  }
+  if (action_result != 0) {
+    errno = action_result;
+    perror("configure Cursor API spawn actions");
+    posix_spawn_file_actions_destroy(&actions);
+    close(input_pipe[0]);
+    close(input_pipe[1]);
+    return 1;
+  }
+
+  char *curl_argv[] = {
+      "curl",           "--fail",       "--silent", "--show-error",
+      "--connect-timeout", "2",         "--max-time", "6",
+      "--header",       "@-",           API_KEY_INFO_URL, NULL,
+  };
+  pid_t child = 0;
+  int spawn_result =
+      posix_spawnp(&child, curl_argv[0], &actions, NULL, curl_argv, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(input_pipe[0]);
+  if (spawn_result != 0) {
+    errno = spawn_result;
+    perror("start Cursor API identity probe");
+    close(input_pipe[1]);
+    return spawn_result == ENOENT ? 127 : 126;
+  }
+
+  static const char header_prefix[] = "Authorization: Bearer ";
+  int write_result =
+      write_all(input_pipe[1], header_prefix, sizeof(header_prefix) - 1);
+  if (write_result == 0) {
+    write_result = write_all(input_pipe[1], api_key, strlen(api_key));
+  }
+  if (write_result == 0) {
+    write_result = write_all(input_pipe[1], "\n", 1);
+  }
+  if (write_result < 0 && errno != EPIPE) {
+    perror("send Cursor API authorization");
+  }
+  close(input_pipe[1]);
+
+  int child_result = wait_for_child(child);
+  return write_result == 0 ? child_result : 1;
 }
 
 static int run_proxy(const char *real_bin, char **child_argv) {
@@ -229,8 +363,14 @@ int main(int argc, char **argv) {
   const char *api_key = getenv(API_KEY_ENV);
   bool has_api_key = api_key != NULL && api_key[0] != '\0';
   bool is_acp = argc > 1 && strcmp(argv[1], "acp") == 0;
-  argv[0] = (char *)real_bin;
+  bool is_about_json = argc == 4 && strcmp(argv[1], "about") == 0 &&
+                       strcmp(argv[2], "--format") == 0 &&
+                       strcmp(argv[3], "json") == 0;
+  if (has_api_key && is_about_json) {
+    return run_account_probe(api_key);
+  }
 
+  argv[0] = (char *)real_bin;
   if (!is_acp || !has_api_key) {
     execvp(real_bin, argv);
     int exec_error = errno;

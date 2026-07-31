@@ -9,14 +9,45 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 )
 
 const (
-	realBinEnv = "CURSOR_AGENT_REAL_BIN"
-	apiKeyEnv  = "CURSOR_API_KEY"
+	realBinEnv    = "CURSOR_AGENT_REAL_BIN"
+	apiKeyEnv     = "CURSOR_API_KEY"
+	apiKeyInfoURL = "https://api.cursor.com/v0/me"
 )
+
+func runAccountProbe(apiKey string) (int, error) {
+	command := exec.Command(
+		"curl",
+		"--fail",
+		"--silent",
+		"--show-error",
+		"--connect-timeout",
+		"2",
+		"--max-time",
+		"6",
+		"--header",
+		"@-",
+		apiKeyInfoURL,
+	)
+	command.Stdin = strings.NewReader("Authorization: Bearer " + apiKey + "\n")
+	command.Stdout = os.Stdout
+	command.Stderr = os.Stderr
+
+	err := command.Run()
+	if err == nil {
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), nil
+	}
+	return 1, fmt.Errorf("run Cursor API identity probe: %w", err)
+}
 
 type authenticateRequest struct {
 	Method string          `json:"method"`
@@ -155,7 +186,21 @@ func main() {
 
 	args := os.Args[1:]
 	isACP := len(args) > 0 && args[0] == "acp"
-	hasAPIKey := os.Getenv(apiKeyEnv) != ""
+	apiKey := os.Getenv(apiKeyEnv)
+	hasAPIKey := apiKey != ""
+	isAboutJSON := len(args) == 3 &&
+		args[0] == "about" &&
+		args[1] == "--format" &&
+		args[2] == "json"
+
+	if hasAPIKey && isAboutJSON {
+		code, err := runAccountProbe(apiKey)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Cursor API identity probe failed: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(code)
+	}
 
 	if !isACP || !hasAPIKey {
 		path, err := exec.LookPath(realBin)

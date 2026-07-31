@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$*" == *"test-only-key"* ]]; then
+  printf 'API key leaked into curl arguments\n' >&2
+  exit 1
+fi
+
+IFS= read -r authorization
+if [[ "$authorization" != "Authorization: Bearer test-only-key" ]]; then
+  printf 'unexpected authorization header\n' >&2
+  exit 1
+fi
+
+if [[ "${*: -1}" != "https://api.cursor.com/v0/me" ]]; then
+  printf 'unexpected Cursor API endpoint\n' >&2
+  exit 1
+fi
+
+printf '%s\n' \
+  '{"apiKeyName":"T3 Code","createdAt":"2026-07-30T22:23:01.720Z","userEmail":"person@example.com"}'
